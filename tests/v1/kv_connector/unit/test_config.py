@@ -139,17 +139,72 @@ def _build_config(
 
 
 @pytest.mark.parametrize(
-    "kv_connector", ["NixlConnector", "MooncakeConnectorV1", "SomeOOTConnector"]
+    "kv_connector",
+    [
+        "NixlConnector",
+        "MooncakeConnectorV1",
+        "SomeOOTConnector",
+        # Inherits the base class default instead of declaring its access.
+        "ExampleConnector",
+    ],
 )
 def test_kv_connector_rejects_expandable_segments(monkeypatch, kv_connector):
     """KV connectors that pin KV cache memory (e.g. via ibv_reg_mr) are
     invalidated when expandable_segments lets the CUDA VMM allocator remap
     the underlying physical pages. We can't enumerate every connector that
-    does this (especially OOT ones), so reject the combination whenever any
-    connector is configured."""
+    does this (especially OOT ones), so reject the combination unless the
+    connector declares in-process access."""
     monkeypatch.setenv("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
     with pytest.raises(ValueError, match="expandable_segments"):
         _build_config(kv_connector=kv_connector)
+
+
+def test_in_process_kv_connector_allows_expandable_segments(monkeypatch):
+    """SimpleCPUOffloadConnector declares in-process access: it copies KV
+    blocks with copy calls on device pointers, which remaps do not break."""
+    monkeypatch.setenv("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+    _build_config(kv_connector="SimpleCPUOffloadConnector")
+
+
+@pytest.mark.parametrize(
+    ("children", "allowed"),
+    [
+        (["SimpleCPUOffloadConnector"], True),
+        (["SimpleCPUOffloadConnector", "NixlConnector"], False),
+        (["SimpleCPUOffloadConnector", "ExampleConnector"], False),
+        ([], False),
+    ],
+)
+def test_multi_connector_expandable_segments_needs_all_in_process(
+    monkeypatch, children, allowed
+):
+    """MultiConnector passes only if every child declares in-process access."""
+    monkeypatch.setenv("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+    extra = {
+        "connectors": [{"kv_connector": c, "kv_role": "kv_both"} for c in children]
+    }
+    if allowed:
+        _build_config(kv_connector="MultiConnector", kv_connector_extra_config=extra)
+    else:
+        with pytest.raises(ValueError, match="expandable_segments"):
+            _build_config(
+                kv_connector="MultiConnector", kv_connector_extra_config=extra
+            )
+
+
+@pytest.mark.parametrize(
+    ("kv_connector", "declares"),
+    [
+        ("SimpleCPUOffloadConnector", True),
+        ("NixlConnector", True),
+        ("ExampleConnector", False),
+        ("SomeOOTConnector", False),
+    ],
+)
+def test_declares_kv_cache_access(kv_connector, declares):
+    """Only a connector's own `kv_cache_access` counts as a declaration."""
+    config = KVTransferConfig(kv_connector=kv_connector, kv_role="kv_both")
+    assert KVConnectorFactory.declares_kv_cache_access(config) == declares
 
 
 def test_kv_connector_allows_expandable_segments_with_sleep_mode(monkeypatch):

@@ -1422,8 +1422,11 @@ class VllmConfig:
         # producing RDMA failures like IBV_WC_REM_ACCESS_ERR /
         # NIXL_ERR_REMOTE_DISCONNECT at the first inter-node KV transfer.
         # We can't enumerate every in-tree and out-of-tree connector that
-        # pins memory, so we conservatively reject the combination whenever
-        # any KV connector is configured.
+        # pins memory, so we conservatively reject the combination unless
+        # every configured connector declares (overrides `kv_cache_access`)
+        # that it only accesses the KV cache in-process: copy kernels and
+        # torch ops on device pointers stay valid across remaps, because the
+        # driver resolves virtual addresses on every access.
         #
         # CuMem allocator is exempt: CuMemAllocator.use_memory_pool toggles
         # expandable_segments off around its pool (see #40812), so the KV
@@ -1435,11 +1438,15 @@ class VllmConfig:
             return
         if self.model_config is not None and (self.model_config.enable_cumem_allocator):
             return
+        if self._kv_connectors_declare_in_process_access():
+            return
 
         raise ValueError(
             f"KV connector {self.kv_transfer_config.kv_connector} is "
             "incompatible with PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True "
-            "unless enable_cumem_allocator is also enabled. PyTorch's CUDA VMM "
+            "unless enable_cumem_allocator is also enabled, or every "
+            "configured connector declares in-process KV cache access "
+            "(KVCacheAccess.IN_PROCESS). PyTorch's CUDA VMM "
             "allocator can remap KV cache virtual addresses to different "
             "physical pages, invalidating any pinned/registered KV memory "
             "(e.g. IB memory regions registered by NIXL or Mooncake). Either "
@@ -1448,6 +1455,21 @@ class VllmConfig:
             "routes KV allocations through CuMemAllocator's pool, where "
             "expandable_segments is automatically disabled)."
         )
+
+    def _kv_connectors_declare_in_process_access(self) -> bool:
+        """Whether every configured KV connector declares, through its own
+        `kv_cache_access`, that it only accesses the device KV cache inside
+        this process (no registration with UCX or RDMA, no export to another
+        process, no legacy CUDA IPC)."""
+        # Lazy import to avoid circular dependencies
+        from vllm.distributed.kv_transfer.kv_connector.factory import (
+            KVConnectorFactory,
+        )
+
+        assert self.kv_transfer_config is not None
+        if not KVConnectorFactory.declares_kv_cache_access(self.kv_transfer_config):
+            return False
+        return self.kv_transfer_config.kv_cache_access() == KVCacheAccess.IN_PROCESS
 
     def _verify_sampling_replay_config(self) -> None:
         model_config = self.model_config

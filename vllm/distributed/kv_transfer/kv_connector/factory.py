@@ -161,6 +161,31 @@ class KVConnectorFactory:
         return access
 
     @classmethod
+    def declares_kv_cache_access(cls, kv_transfer_config: "KVTransferConfig") -> bool:
+        """Whether every configured connector, directly or in MultiConnector,
+        defines its own `kv_cache_access` instead of inheriting the base class
+        default (`IN_PROCESS`), so its answer can be relied on. False for a
+        connector that cannot be resolved."""
+        if kv_transfer_config.kv_connector == "MultiConnector":
+            children = kv_transfer_config.kv_connector_extra_config.get(
+                "connectors", []
+            )
+            return bool(children) and all(
+                cls.declares_kv_cache_access(
+                    KVTransferConfig(
+                        **{"engine_id": kv_transfer_config.engine_id, **child}
+                    )
+                )
+                for child in children
+            )
+        try:
+            connector_cls = cls.get_connector_class(kv_transfer_config)
+        except (ValueError, ImportError):
+            return False
+        owner = next(c for c in connector_cls.__mro__ if "kv_cache_access" in vars(c))
+        return owner is not KVConnectorBaseType
+
+    @classmethod
     def supports_hma_config(cls, kv_transfer_config: "KVTransferConfig") -> bool:
         """Return whether this KV transfer config supports HMA.
 
